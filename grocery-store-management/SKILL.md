@@ -153,6 +153,7 @@ migrations/
 | 1.8 | Dashboard & Business Analytics | ผ่านการทดสอบ Owner/Staff |
 | 1.9 | Expense & Cash Flow Management | ผ่านการทดสอบหลัก |
 | 2.0 | Financial Management & Accounting Foundation | ผ่านการทดสอบหลัก รวม Staff API authorization |
+| 2.1 | Automated Accounting & General Ledger | Implemented in Phase 2.1 working source; รอผู้ใช้ติดตั้งและทดสอบ Local |
 
 ### 4.1 Baseline สำคัญของ Phase 2.0
 
@@ -282,6 +283,81 @@ P&L เป็นรายงานเพื่อการบริหาร ไ
 - เมื่อพบ PO/GR ไม่สัมพันธ์ ให้ตรวจ FK ก่อนแก้ไข: `goods_receipts.purchase_order_id` และ `goods_receipt_items.purchase_order_item_id`
 - อย่าแก้ยอดด้วยการเพิ่ม GR, Lot หรือ Stock Movement ซ้ำ
 
+
+### 5.8 Phase 2.1 — Automated Accounting & General Ledger
+**สถานะ Phase 2.1:** Implemented and tested in Local successfully (13/12/2026)
+
+ผลการทดสอบ:
+- Opening Position และ Automated Journal ผ่าน
+- POS Sale และ Goods Receipt Journal ผ่าน
+- Expense และ Expense Reversal ผ่าน
+- Supplier Payment และ Supplier Payment Reversal ผ่าน
+- Refund Automated Journal และการคืน Stock / Lot ผ่าน
+- General Ledger ทั้ง 8 บัญชีผ่าน
+- Trial Balance: Debit = Credit, Difference = 0.00
+- Staff Authorization สำหรับ General Ledger API ผ่าน
+
+หมายเหตุ: Production Build และการตรวจ Typecheck รอบสุดท้ายต้องยืนยันจาก Source Code หลังติดตั้งชุดล่าสุด
+
+---
+
+Migration `0015_automated_accounting_general_ledger.sql` เป็นจุดเริ่มระบบ Journal อัตโนมัติ:
+- เพิ่ม `journal_entries.origin_type`, `origin_id`, `related_entity_id`
+- Unique partial index บังคับธุรกรรมต้นทางหนึ่งรายการต่อ Journal origin เดียว
+- เพิ่มบัญชี `coa-1301` เงินจ่ายล่วงหน้า Supplier
+- เพิ่ม `expense_categories.chart_account_id` และผูกหมวดค่าธรรมเนียมธนาคารกับ `coa-6201`; หมวดค่าใช้จ่ายทั่วไปกับ `coa-6101`
+- เพิ่ม `accounting_automation_settings` โดยตั้ง `cutover_date` เป็นวันที่ไทย ณ เวลาที่ Apply Migration และ `enabled=1`
+- เพิ่ม `accounting_opening_po_positions` เพื่อจำยอดเจ้าหนี้และเงินจ่ายล่วงหน้าราย PO ก่อน Cutover
+- สร้าง Journal `opening_balance_import` แบบครั้งเดียว เพื่อยกยอดสินค้าคงเหลือ, AP, Supplier Advances, VAT payable สุทธิ และกระแสเงินสดสะสมก่อน Cutover เข้าสู่ General Ledger
+- ยอดยกมา/การโอนเงิน Phase 2.0 ที่บันทึกเป็น Journal แล้วไม่ถูกนำเข้าซ้ำ
+
+#### Auto Journal หลัง Cutover
+เฉพาะธุรกรรมที่มีวันที่บัญชี (`entryDate`) ตั้งแต่ `cutover_date` เป็นต้นไป และเมื่อ `enabled=1` จึงสร้าง Journal อัตโนมัติ โดยบันทึก Journal, Journal Lines และสถานะธุรกรรมใน D1 batch เดียวกัน
+
+| ธุรกรรมต้นทาง | เดบิต | เครดิต |
+|---|---|---|
+| POS Sale | บัญชีเงินรับตาม payment mapping; COGS 5101 | รายได้ขาย 4101; VAT payable 2201; Inventory 1200 |
+| Approved Goods Receipt | Inventory 1200 | Accounts Payable 2101 |
+| ใช้ Supplier Advance เมื่อรับสินค้า | Accounts Payable 2101 | Supplier Advance 1301 |
+| Approved Return | Contra Revenue 4191; VAT payable 2201 | บัญชีเงินคืนตาม refund method |
+| สินค้าคืนสภาพดี | Inventory 1200 | COGS 5101 |
+| Return ของ Sale ก่อน Cutover | Opening Equity 3102 แทน Contra Revenue / COGS reversal | บัญชีเงินคืน / Opening Equity ตามรายการ |
+| Expense | บัญชีค่าใช้จ่ายตามหมวด 6101/6201 | บัญชีเงินจ่ายตาม payment mapping |
+| Supplier Payment ส่วนที่ตัด AP | Accounts Payable 2101 | บัญชีเงินจ่าย |
+| Supplier Payment ส่วนที่เป็นเงินล่วงหน้า | Supplier Advance 1301 | บัญชีเงินจ่าย |
+| Void Expense / Supplier Payment | Reverse Debit/Credit ของ Journal ต้นฉบับ | กลับรายการทุกบรรทัด |
+
+รายละเอียดสำคัญ:
+- Auto Journal lines ใช้ `financial_account_id = NULL` โดยตั้งใจ เพราะ Phase 2.0 account balance ยังอ่าน source transactions อยู่ การผูก financial account ซ้ำจะทำให้ยอด cash/bank operational balance เพิ่มสองครั้ง
+- Auto Journal ใช้ `origin_type` + `origin_id` เป็น idempotency key; unique index ป้องกัน Journal ซ้ำ
+- Journal อัตโนมัติ Post ใน batch เดียวกับธุรกรรมต้นทางและใช้ trigger ตรวจอย่างน้อย 2 lines และ Debit=Credit
+- Journal ที่ Post แล้ว Immutable ตาม trigger ของ Phase 2.0
+- การยกเลิก Expense/Supplier Payment หลัง Cutover ต้องมี Original Journal และสร้าง Reversal Journal; หากเป็น Legacy transaction ที่ไม่มี Journal ให้บล็อก void และให้ผู้ทำบัญชีปรับปรุง
+- ห้าม void Supplier Payment ที่มี Supplier Advance ถูกนำไปหักกับ Goods Receipt ภายหลังแล้ว จนกว่าจะทำรายการปรับปรุงอย่างถูกต้อง
+- การคืนสินค้าบางส่วนคำนวณ VAT แบบ cumulative rounding ต่อ `sale_item_id` เพื่อให้ผลรวมหลายครั้งเท่ากับการปัดเศษสะสม ไม่ปัดเศษแยกจนคลาดเคลื่อน
+
+#### Supplier Advance และ AP Cutover
+- `accounting_opening_po_positions` เก็บ received, allocated paid, opening payable และ opening advance ต่อ PO ณ Cutover
+- เมื่อ GR หลัง Cutover ได้รับอนุมัติ ระบบนำ opening advance และ advance ใหม่ที่ยังไม่ถูกใช้มาตัด AP; ไม่สร้างการรับสินค้า/Movement ซ้ำ
+- เงินจ่าย Supplier ที่ไม่ได้จัดสรร PO เป็น Unallocated Advance (1301)
+- Quick Stock In ที่ไม่มี PO สร้าง AP (2101) ตาม Supplier และรวมเป็น AP ใน Opening Position
+- ห้ามใช้ supplier payment ที่ `voided` มาคำนวณ AP หรือ Advance
+
+#### Cutover date และ Backdating
+- `shouldAutoPost()` เป็นผู้ตัดสินว่า Auto Journal จะถูกสร้างหรือไม่; หากไม่มี `accounting_automation_settings` (ยังไม่ Apply Migration 0015) ต้อง fail closed และห้ามบันทึกธุรกรรมการเงินแบบไม่มี Journal
+- Expense และ Supplier Payment ที่ลงวันที่ก่อน Cutover ถูกปฏิเสธ เพราะไม่มี Journal auto post สำหรับวันที่ดังกล่าว
+- บัญชีการเงินใหม่ต้องตั้ง `opening_balance_date` ไม่ก่อน Cutover
+- Transfer ใหม่ต้องไม่ลงวันที่ก่อน Cutover
+- ห้ามแก้ `cutover_date` ด้วยการ UPDATE เอง เพราะ Opening Position เป็นยอดยกมาที่คำนวณครั้งเดียว ต้องวางแผน Re-cutover ผ่านกระบวนการบัญชีที่ตรวจสอบได้
+
+#### General Ledger API
+```text
+GET /api/accounting/general-ledger?accountCode=1101&fromDate=YYYY-MM-DD&toDate=YYYY-MM-DD  Owner only
+```
+แสดงยอดยกมาก่อนงวด Debit/Credit ในงวด รายการ Journal ที่ Post แล้ว และ Running/Closing Balance
+
+ข้อจำกัด: รายการเดิมก่อน Cutover ถูกสรุปเป็น Opening Position ไม่ได้ Backfill เป็น Journal รายธุรกรรมย้อนหลัง; GL แสดงรายการอัตโนมัติแบบแยกเอกสารตั้งแต่ Cutover เป็นต้นไป
+
 ## 6. API ที่สำคัญ
 
 ตรวจ `src/server/index.ts` รุ่นปัจจุบันก่อนเพิ่มหรือเปลี่ยน Route ทุกครั้ง
@@ -369,6 +445,7 @@ POST  /api/supplier-payments/:id/void    Owner only
 
 ```text
 GET   /api/accounting/overview            Owner only
+GET   /api/accounting/general-ledger       Owner only (Phase 2.1)
 POST  /api/accounting/accounts            Owner only
 POST  /api/accounting/transfers           Owner only
 POST  /api/accounting/reconciliations     Owner only
@@ -402,10 +479,11 @@ POST  /api/accounting/reconciliations     Owner only
 
 ## 8. Migration และการจัดการเวอร์ชัน
 
-Migration ล่าสุดที่ยืนยันใน Baseline Phase 2.0 คือ:
+Migration ล่าสุดใน Baseline Phase 2.0 คือ `0014_financial_accounting_foundation.sql` ส่วน Phase 2.1 working source เพิ่ม Migration `0015_automated_accounting_general_ledger.sql` (ต้องตรวจว่าผู้ใช้ Apply แล้วหรือยัง ก่อนสั่ง Apply ซ้ำ)
 
 ```text
 0014_financial_accounting_foundation.sql
+0015_automated_accounting_general_ledger.sql  # Phase 2.1
 ```
 
 กฎ Migration:
@@ -544,13 +622,17 @@ npx wrangler dev
 - Reconciliation difference != 0 ได้ `needs_review`
 - P&L เทียบกับ Dashboard ในช่วงวันที่เดียวกัน
 - Accounts Payable ตรวจจาก PO/GR/Payment Allocation
-- Staff เรียก `/api/accounting/overview`, `/api/accounting/accounts`, `/api/accounting/transfers`, `/api/accounting/reconciliations` ไม่ได้
+- Staff เรียก `/api/accounting/overview`, `/api/accounting/general-ledger`, `/api/accounting/accounts`, `/api/accounting/transfers`, `/api/accounting/reconciliations` ไม่ได้
+- หลัง Cutover: Sale, approved Return, approved GR, Expense และ Supplier Payment ต้องสร้าง Auto Journal ที่สมดุลและมี origin id ไม่ซ้ำ
+- Expense/Supplier Payment void ต้องสร้าง Reversal Journal; บล็อก void Legacy transaction ที่ไม่มี Journal
+- Goods Receipt หลัง Cutover ต้อง consume Supplier Advance เดิม/ใหม่ได้โดยไม่สร้าง Lot หรือ Movement ซ้ำ
+- บัญชีใหม่และ Account Transfer ต้องไม่ backdate ก่อน Cutover
 
 ## 12. ข้อจำกัดที่ห้ามกล่าวอ้างเกินจริง
 
 ระบบปัจจุบันยังไม่ใช่ ERP หรือระบบบัญชีเต็มรูปแบบ:
 
-- Phase 2.0 ยังไม่ได้สร้าง Journal Entry คู่ให้อัตโนมัติสำหรับทุก POS Sale, Return, Expense และ Supplier Payment
+- Phase 2.1 สร้าง Auto Journal เฉพาะธุรกรรมตั้งแต่ Cutover date; ธุรกรรมก่อน Cutover สรุปเป็น Opening Position ไม่ได้ Backfill รายธุรกรรม
 - P&L เป็นประมาณการเพื่อบริหาร ไม่ใช่งบการเงินรับรองตามมาตรฐาน
 - ยังไม่รองรับภาษีซื้อ/ภาษีเงินได้/การยื่นภาษีครบถ้วน
 - Reconciliation ยังเทียบยอดรวม ไม่ได้จับคู่ Statement ทีละบรรทัด
