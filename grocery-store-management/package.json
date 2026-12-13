@@ -1,0 +1,31 @@
+{
+  "name": "grocery-store-management",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "cf-typegen": "wrangler types",
+    "deploy": "npm run build && wrangler deploy",
+    "db:local": "wrangler d1 migrations apply grocery-store-management --local",
+    "db:remote": "wrangler d1 migrations apply grocery-store-management --remote",
+    "db:list": "wrangler d1 migrations list grocery-store-management --remote",
+    "dev:worker": "npm run build && wrangler dev",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "hono": "^4.7.0",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0"
+  },
+  "devDependencies": {
+    "@types/react": "^19.0.0",
+    "@types/react-dom": "^19.0.0",
+    "@vitejs/plugin-react": "^4.3.4",
+    "typescript": "^5.7.3",
+    "vite": "^6.0.7",
+    "wrangler": "^4.0.0",
+    "@types/node": "^22.10.0"
+  }
+}
